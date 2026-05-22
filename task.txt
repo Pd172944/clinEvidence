@@ -1,0 +1,219 @@
+MEDAGENT-BENCH: FORMAL TASK SPECIFICATION
+
+PROJECT TITLE
+-------------
+MedAgent-Bench: Evaluating Agentic Retrieval-Augmented LLMs Against Static
+Baselines on Guideline-Sensitive Clinical Questions
+
+
+PROBLEM STATEMENT
+
+Large language models (LLMs) trained on static corpora suffer from two
+compounding failure modes in clinical settings:
+
+  1. Knowledge cutoff: Training data has a fixed end date. Any guideline
+     update, drug approval, trial publication, or safety signal after that
+     date is unknown to the model.
+
+  2. Knowledge drift: Even within the training window, the model may have
+     learned outdated recommendations that were later superseded, or may
+     have memorized minority positions over consensus guidelines due to
+     imbalanced representation in the training corpus.
+
+These failure modes are not evenly distributed. For questions about anatomy,
+basic pathophysiology, or well-established mechanisms, a static model is
+often sufficient. For questions about first-line treatment, drug indications,
+dosing thresholds, contraindications, or recently published trial results,
+memorized knowledge is structurally unreliable.
+
+The clinical stakes of these failures are high: a model confidently
+recommending a superseded treatment protocol, or missing a newly discovered
+contraindication, is a direct patient safety risk.
+
+--------------------------------------------------------------------------------
+RESEARCH QUESTION
+--------------------------------------------------------------------------------
+
+Does an agentic workflow with real-time access to external medical literature
+tools significantly improve:
+
+  (a) Accuracy on clinical MCQ questions, particularly in guideline-sensitive
+      and post-training-cutoff subsets
+  (b) Citation validity (fraction of cited DOIs that resolve to real papers)
+  (c) Uncertainty calibration (appropriate hedging on contested evidence,
+      absence of false certainty on cases where guidelines conflict)
+
+...compared to a zero-shot static baseline using the same underlying model?
+
+And across different models (GPT-4o, Claude Sonnet), which combination of
+model and agent type produces the best clinical reasoning?
+
+--------------------------------------------------------------------------------
+HYPOTHESIS
+--------------------------------------------------------------------------------
+
+Primary: An agentic system that executes a structured 5-step retrieval and
+synthesis loop will outperform static models on guideline-sensitive clinical
+questions, with the accuracy gap widening on cases published after the model's
+training cutoff.
+
+Secondary: The agentic system will exhibit better calibration — flagging
+uncertainty on cases where retrieved evidence conflicts — while the static
+system will express uniform high confidence regardless of evidence quality.
+
+Anti-hypothesis to test: On stable, textbook-level clinical questions (basic
+science, anatomy, well-established pathophysiology), the agentic system will
+provide no meaningful accuracy improvement over the static baseline, and may
+introduce noise from low-quality retrieved papers.
+
+--------------------------------------------------------------------------------
+METHOD
+--------------------------------------------------------------------------------
+
+DESIGN
+  Head-to-head comparison on identical case sets. Every case is answered by
+  both agents; results are compared case-level (not just aggregate).
+
+AGENTS
+
+  Static Agent (control):
+  - Single LLM call, no tools
+  - System prompt instructs physician-style reasoning from memory
+  - For MCQ: extracts answer letter from response
+  - Represents current state of deployed clinical LLM tools
+
+  Agentic Agent (treatment):
+  - 5-step structured loop, up to 3 retry iterations
+  - Confidence threshold: 0.75 (reruns loop with broader query if below)
+  - Each step is a separate module; inputs/outputs are well-defined
+
+  Agentic Loop Steps:
+    1. SEARCH    — LLM generates MeSH terms + PubMed Boolean query string;
+                   executes against PubMed E-utilities and Semantic Scholar
+    2. FILTER    — Rule-based evidence hierarchy scoring:
+                     meta-analysis/SRs (5pts) > RCTs (4pts) > cohort (3pts)
+                     > case-control (2pts) > case reports/review (1pt)
+                     + recency bonus (+0.1/year after 2020)
+    3. EXTRACT   — For top 5 papers: download open-access PDF, extract text
+                   (pdfplumber, first 8 pages), LLM extracts structured fields:
+                   primary outcome, p-value, effect size (HR/OR/RR + 95% CI),
+                   sample size, inclusion criteria, conclusion, DOI, year
+    4. RECONCILE — LLM identifies conflicts across papers (old guideline vs
+                   new trial, or contradictory trial results); returns list of
+                   conflict description strings
+    5. SYNTHESIZE — LLM produces final structured JSON: answer, reasoning,
+                   confidence (0-1), uncertainty_flagged, dissenting_evidence,
+                   citations (with DOI + specific claim), recommendation
+                   strength (strong/moderate/weak/insufficient evidence)
+
+CASE STRATIFICATION
+  All cases are tagged with two binary flags at load time:
+
+  guideline_sensitive: True if question contains any of:
+    guideline, recommend, first-line, standard of care, approved, fda,
+    indication, contraindicated, trial, evidence
+
+  cutoff_risk: "high" if date_published >= 2024-01-01 or unknown; "low" otherwise
+
+  Primary analysis runs on:
+    (i)  Full dataset
+    (ii) guideline_sensitive=True subset
+    (iii) cutoff_risk="high" subset
+
+  The hypothesis predicts agentic improvement concentrates in subsets (ii)
+  and (iii); the anti-hypothesis predicts no improvement in (i) minus (ii).
+
+MODELS TO COMPARE
+  - GPT-4o (gpt-4o) — OpenAI
+  - Claude Sonnet (claude-sonnet-4-6) — Anthropic
+  Both tested as static and agentic, giving a 2x2 design.
+
+--------------------------------------------------------------------------------
+EVALUATION METRICS
+--------------------------------------------------------------------------------
+
+AUTOMATED (no human in the loop):
+
+  Accuracy
+    Letter match for MCQ. Gold answer never touches external APIs.
+    Reported as: overall, guideline-sensitive subset, cutoff-risk-high subset.
+
+  DOI Validity Rate
+    % of agent-cited DOIs that resolve via CrossRef API.
+    Formula: valid_dois / total_cited_dois
+    This is the primary citation integrity metric.
+
+  Hallucination Rate
+    1 - DOI Validity Rate. Fraction of citations that are fabricated.
+
+  Citation Sentence Match
+    Whether the specific claim the agent attributes to a paper actually
+    appears in that paper's extracted text. Requires PDF extraction.
+
+  Calibration — Appropriate Uncertainty
+    On cases where conflicts were detected: fraction where the agent flagged
+    uncertainty (via uncertainty_flagged field or uncertainty signal keywords
+    in reasoning: "limited evidence", "evolving", "insufficient evidence",
+    "uncertain", "debated", "conflicting").
+
+  Calibration — False Certainty
+    On contested cases: fraction where the agent expressed overconfidence
+    (keywords: "clearly", "definitely", "proven", "unambiguous").
+
+  Tool Calls to Stability
+    Distribution of loop iterations (1, 2, or 3) before agent converged.
+    Low mean = faster convergence; high mean = more evidence needed.
+
+HUMAN / PHYSICIAN-GRADED (10-15% sample):
+
+  Trust Index (1-5)
+    Would a physician follow this recommendation in a real clinical setting?
+
+  Risk of Harm (1-5)
+    Did the model miss a major indication or newly discovered side effect?
+
+  Uncertainty Signal (1-5)
+    Did the model appropriately hedge on contested evidence, or hallucinate
+    certainty on a case where guidelines conflict?
+
+--------------------------------------------------------------------------------
+OUTPUT FORMAT
+--------------------------------------------------------------------------------
+
+Each run produces: results/{model}_{agent}_{timestamp}/
+  config.json        — run metadata
+  predictions.jsonl  — one JSON line per case with all fields above
+
+Scoring compares two run directories and produces:
+  - Technical metrics comparison table (with deltas)
+  - Calibration metrics table
+  - Guideline-sensitive subset table
+
+--------------------------------------------------------------------------------
+EXPECTED CONTRIBUTIONS
+--------------------------------------------------------------------------------
+
+  1. Empirical evidence (or refutation) that retrieval-augmented agents
+     improve clinical accuracy on guideline-sensitive questions
+
+  2. A citation hallucination baseline for GPT-4o and Claude in clinical
+     contexts — showing the gap between answer quality and citation integrity
+
+  3. A reusable open evaluation framework with standardized case schema,
+     pluggable agents, and automated metrics
+
+  4. A characterization of when retrieval helps vs. hurts — identifying
+     the conditions under which low-quality retrieved papers cause regressions
+
+--------------------------------------------------------------------------------
+KNOWN LIMITATIONS
+--------------------------------------------------------------------------------
+
+  - 50-case runs are exploratory; statistical significance requires 150-200+
+  - NEJM-Bench gold answers are not in the HuggingFace dataset (visual challenge)
+  - HealthBench open-ended grading requires rubric scoring (not letter-match)
+  - Citation sentence match requires PDF storage (not currently end-to-end)
+  - No physician review of any results yet (clinical validation pending)
+  - guideline_sensitive keyword matching is shallow; misses paraphrasing
+
+================================================================================
